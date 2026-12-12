@@ -497951,4 +497951,382 @@ task.spawn(function()
     end
 end)
 
+-- ═══════════════════════════════════════════════════════════════════════════
+-- === GOD MODE (ported from the MUE native God Mode controller) ===
+--
+-- Source: the yurei_god_mode controller of the MUE build
+-- (startGodModeController / env.__YUREI_GOD_SET).
+--
+-- Technique: every Heartbeat the HumanoidRootPart is moved far into the void
+-- (random radial point plus one axis pinned at the hold value). A RenderStep
+-- bound a couple of priorities before the camera pass writes the original
+-- CFrame back, so the local character and camera never see the jump while the
+-- replicated position stays inside the void. Hit registration of everyone
+-- else then resolves against a position nobody can reach.
+--
+-- Port differences from the original:
+--   * the toggle lives in its own "God Mode" groupbox through the native
+--     groupbox API instead of patching the RageBot dropdown from the outside
+--   * void method, distance, axis hold value and refresh interval are tunable
+--   * conflicting character controllers (RageBot, Fly, Anti-Aim floor hide,
+--     Auto Void Spam) are parked while God Mode runs and restored afterwards
+--   * position restore only fires while the root is still at our own void
+--     point, so Fly or any other controller keeps its own position
+-- ═══════════════════════════════════════════════════════════════════════════
+local okGm, errGm = pcall(function()
+    local sharedEnv = getgenv and getgenv() or _G
+    local cloneRef = cloneref or function(value) return value end
+    local Players = cloneRef(game:GetService('Players'))
+    local RunService = cloneRef(game:GetService('RunService'))
+    local player = Players.LocalPlayer
+    if not player then return end
+
+    -- Wait for the library the same way the other add-on blocks do.
+    local lib
+    for _ = 1, 100 do
+        lib = rawget(sharedEnv, 'Library')
+        if lib and lib.Window and lib.Window.Tabs then break end
+        task.wait(0.1)
+    end
+    if not (lib and lib.Window and lib.Window.Tabs) then
+        warn('[GodMode] Library not available')
+        return
+    end
+
+    local function getToggle(id)
+        local toggles = rawget(sharedEnv, 'Toggles')
+        if type(toggles) == 'table' then return toggles[id] end
+        return nil
+    end
+    local function getOption(id)
+        local options = rawget(sharedEnv, 'Options')
+        if type(options) == 'table' then return options[id] end
+        return nil
+    end
+    local function cfg(id, fallback)
+        local toggle = getToggle(id)
+        if toggle and toggle.Value ~= nil then return toggle.Value end
+        local option = getOption(id)
+        if option and option.Value ~= nil then return option.Value end
+        return fallback
+    end
+
+    -- ── tab lookup: Combat first, then the usual fallbacks ──────────────────
+    local godTab
+    for _, wanted in ipairs({ 'combat', 'ragebot', 'rage', 'aim', 'main', 'misc' }) do
+        for name, tab in pairs(lib.Window.Tabs) do
+            if tostring(name):lower() == wanted then godTab = tab; break end
+        end
+        if godTab then break end
+    end
+    if not godTab then
+        warn('[GodMode] no suitable tab found')
+        return
+    end
+
+    -- ── controller state ────────────────────────────────────────────────────
+    local rng = Random and Random.new() or {
+        NextNumber = function(_, a, b) return a + math.random() * (b - a) end,
+        NextInteger = function(_, a, b) return math.random(a, b) end,
+    }
+    local renderName = 'UE_GodModeRestore'
+    local active = false
+    local root, original, voidPoint = nil, nil, nil
+    local heartbeatConn, renderBound = nil, false
+    local lastTeleport = 0
+    local staticOffset = nil
+    local savedStates = nil
+    local syncing = false
+    local lastToggleState = nil
+
+    local conflictingIds = {
+        'ragebot_enabled',
+        'movement_fly',
+        'anti_aim_enabled',
+        'anti_aim_floor_hide', -- underground / floor-hide option
+        'IS_AutoVoidHP',       -- the Auto Void Spam block added further up
+    }
+
+    -- Restore only while the root still sits at our own void point. A position
+    -- written by Fly or another controller is left untouched.
+    local function restore()
+        if not (root and original and voidPoint and root.Parent) then
+            original, voidPoint = nil, nil
+            return
+        end
+        local targetCFrame, rootPart, at = original, root, voidPoint
+        local function apply()
+            if rootPart and rootPart.Parent then
+                pcall(function()
+                    if (rootPart.Position - at).Magnitude < 10000 then
+                        rootPart.CFrame = targetCFrame
+                    end
+                end)
+            end
+        end
+        apply()
+        if task and task.defer then task.defer(apply) end
+        original, voidPoint = nil, nil
+    end
+
+    local function stop()
+        active = false
+        if heartbeatConn then
+            pcall(function() heartbeatConn:Disconnect() end)
+            heartbeatConn = nil
+        end
+        if renderBound then
+            pcall(function() RunService:UnbindFromRenderStep(renderName) end)
+            renderBound = false
+        end
+        restore()
+        root = nil
+        staticOffset = nil
+    end
+
+    local function disableConflicts()
+        savedStates = {}
+        for _, id in ipairs(conflictingIds) do
+            local toggle = getToggle(id)
+            if toggle and type(toggle.SetValue) == 'function' then
+                savedStates[id] = toggle.Value == true
+                if toggle.Value == true then
+                    pcall(function() toggle:SetValue(false) end)
+                end
+            end
+        end
+    end
+
+    local function restoreConflicts()
+        if not savedStates then return end
+        local states = savedStates
+        savedStates = nil
+        for _, id in ipairs(conflictingIds) do
+            local prior = states[id]
+            local toggle = getToggle(id)
+            if prior ~= nil and toggle and type(toggle.SetValue) == 'function' then
+                pcall(function() toggle:SetValue(prior) end)
+            end
+        end
+    end
+
+    -- ── void offset per method ──────────────────────────────────────────────
+    local function voidOffset()
+        local mode = tostring(cfg('GM_Mode', 'Void Teleport'))
+        local dist = tonumber(cfg('GM_Distance', 125000000)) or 125000000
+        local axisValue = tonumber(cfg('GM_AxisValue', 1073741824)) or 1073741824
+        local angle = rng:NextNumber(0, math.pi * 2)
+        local radial = Vector3.new(math.cos(angle) * dist, 0, math.sin(angle) * dist)
+
+        if mode == 'Static' then
+            if not staticOffset then staticOffset = radial end
+            return staticOffset
+        elseif mode == 'Radial' then
+            return radial
+        elseif mode == 'Axis Snap' then
+            local axis = rng:NextInteger(1, 3)
+            if axis == 1 then return Vector3.new(axisValue, 0, 0)
+            elseif axis == 2 then return Vector3.new(0, axisValue, 0)
+            else return Vector3.new(0, 0, axisValue) end
+        end
+
+        -- Void Teleport: original MUE behaviour, radial point with one axis pinned
+        local pos = radial
+        local axis = rng:NextInteger(1, 3)
+        if axis == 1 then pos = Vector3.new(axisValue, pos.Y, pos.Z)
+        elseif axis == 2 then pos = Vector3.new(pos.X, axisValue, pos.Z)
+        else pos = Vector3.new(pos.X, pos.Y, axisValue) end
+        return pos
+    end
+
+    local function onHeartbeat()
+        if not active then return end
+        local character = player.Character
+        local current = character and character:FindFirstChild('HumanoidRootPart')
+        if not current then
+            restore()
+            root = nil
+            return
+        end
+        if current ~= root then
+            restore()
+            root = current
+        end
+        -- A leftover void position must never become the next base position.
+        if original ~= nil then restore() end
+        if voidPoint ~= nil then return end
+
+        local interval = (tonumber(cfg('GM_Interval', 0)) or 0) / 1000
+        if interval > 0 and (tick() - lastTeleport) < interval then return end
+        lastTeleport = tick()
+
+        local cf = root.CFrame
+        original = cf
+        if cfg('GM_ClearVelocity', false) then
+            pcall(function()
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+        local target = cf.Position + voidOffset()
+        voidPoint = target
+        pcall(function() root.CFrame = cf - cf.Position + target end)
+    end
+
+    local function notify(text)
+        if cfg('GM_Notify', true) and lib.Notify then
+            pcall(function() lib:Notify(text, 3) end)
+        end
+    end
+
+    local function syncToggle(value)
+        if syncing then return end
+        local toggle = getToggle('GM_Enabled')
+        if not toggle or type(toggle.SetValue) ~= 'function' then return end
+        syncing = true
+        pcall(function() toggle:SetValue(value) end)
+        syncing = false
+    end
+
+    local function setEnabled(value)
+        value = value == true
+        stop()
+        lastToggleState = value
+        syncToggle(value)
+        if not value then
+            restoreConflicts()
+            notify('[God Mode] OFF')
+            return
+        end
+        if cfg('GM_PauseConflicts', true) then disableConflicts() end
+        active = true
+        lastTeleport = 0
+        local okBind = pcall(function()
+            RunService:BindToRenderStep(renderName, Enum.RenderPriority.Camera.Value - 2, restore)
+        end)
+        renderBound = okBind
+        if not okBind then
+            warn('[GodMode] BindToRenderStep unavailable, the void jump stays visible locally')
+        end
+        heartbeatConn = RunService.Heartbeat:Connect(onHeartbeat)
+        notify('[God Mode] ON - void teleport active')
+    end
+
+    -- Character respawn invalidates the saved position.
+    player.CharacterAdded:Connect(function()
+        root, original, voidPoint, staticOffset = nil, nil, nil, nil
+        if active and not cfg('GM_RestoreOnDeath', true) then
+            setEnabled(false)
+            notify('[God Mode] OFF - respawned')
+        end
+    end)
+
+    pcall(function()
+        local screenGui = lib.ScreenGui
+        if screenGui and typeof and typeof(screenGui) == 'Instance' then
+            screenGui.Destroying:Connect(function()
+                stop()
+                restoreConflicts()
+            end)
+        end
+    end)
+
+    -- ── UI ─────────────────────────────────────────────────────────────────
+    local group = godTab:AddLeftGroupbox('God Mode')
+
+    local function onToggleChanged(state)
+        state = state == true
+        if lastToggleState == state then return end
+        lastToggleState = state
+        setEnabled(state)
+    end
+
+    local toggle
+    local okToggle, created = pcall(function()
+        return group:AddToggle('GM_Enabled', {
+            Text = 'God Mode',
+            Default = false,
+            Tooltip = 'Server sees you inside the void, your own screen stays normal',
+            Callback = onToggleChanged,
+        })
+    end)
+    if okToggle then toggle = created end
+    if toggle and type(toggle.OnChanged) == 'function' then
+        pcall(function() toggle:OnChanged(onToggleChanged) end)
+    else
+        -- no option object returned: read the registered toggle table instead
+        local registered = getToggle('GM_Enabled')
+        if registered and type(registered.OnChanged) == 'function' then
+            pcall(function() registered:OnChanged(onToggleChanged) end)
+        end
+    end
+
+    pcall(function()
+        group:AddDropdown('GM_Mode', {
+            Text = 'Void Method',
+            Values = { 'Void Teleport', 'Radial', 'Axis Snap', 'Static' },
+            Default = 1,
+            Tooltip = 'Void Teleport = original MUE behaviour (radial point, one axis pinned)',
+        })
+        group:AddSlider('GM_Distance', {
+            Text = 'Distance',
+            Default = 125000000,
+            Min = 1000000,
+            Max = 500000000,
+            Rounding = 0,
+            Suffix = ' studs',
+        })
+        group:AddSlider('GM_AxisValue', {
+            Text = 'Axis Hold Value',
+            Default = 1073741824,
+            Min = 1000000,
+            Max = 2147483000,
+            Rounding = 0,
+        })
+        group:AddSlider('GM_Interval', {
+            Text = 'Refresh',
+            Default = 0,
+            Min = 0,
+            Max = 500,
+            Rounding = 0,
+            Suffix = ' ms',
+            Tooltip = '0 = every Heartbeat, otherwise the minimum time between two void jumps',
+        })
+        group:AddToggle('GM_PauseConflicts', {
+            Text = 'Park conflicting features',
+            Default = true,
+            Tooltip = 'Turns off RageBot / Fly / Anti-Aim floor hide / Auto Void Spam while God Mode runs, restores them after',
+        })
+        group:AddToggle('GM_ClearVelocity', {
+            Text = 'Clear velocity',
+            Default = false,
+        })
+        group:AddToggle('GM_RestoreOnDeath', {
+            Text = 'Keep on respawn',
+            Default = true,
+        })
+        group:AddToggle('GM_Notify', {
+            Text = 'Notify on toggle',
+            Default = true,
+        })
+    end)
+
+    -- External access and clean hand-off on a second load of this script.
+    local api = {
+        Set = setEnabled,
+        Stop = function()
+            setEnabled(false)
+            syncToggle(false)
+        end,
+        IsActive = function() return active end,
+    }
+    local prior = rawget(sharedEnv, 'UE_GodMode')
+    if type(prior) == 'table' and type(prior.Stop) == 'function' then
+        pcall(prior.Stop)
+    end
+    sharedEnv.UE_GodMode = api
+end)
+if not okGm then
+    warn('[GodMode] failed to load: ' .. tostring(errGm))
+end
 return _result
