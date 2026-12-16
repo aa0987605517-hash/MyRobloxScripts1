@@ -583,10 +583,24 @@ function Native.library(captures)
                 return uiLibrary:Notify(resultOrError:sub(matchEnd + 1), 3)
             end
         end
+        local saveQueued = false
         function uiLibrary:AttemptSave()
-            if uiLibrary.SaveManager then
-                uiLibrary.SaveManager:Save()
-            end
+            if not uiLibrary.SaveManager then return end
+            -- A text box calls this once per keystroke, and Save() serialises
+            -- every option and rewrites the config file. On mobile that single
+            -- call is the whole freeze: coalesce a burst into one write.
+            if saveQueued then return end
+            saveQueued = true
+            task.delay(0.3, function()
+                -- Destroying the UI flushes immediately and clears the flag,
+                -- so this late callback has nothing left to write.
+                if not saveQueued then return end
+                saveQueued = false
+                local manager = uiLibrary.SaveManager
+                if manager then
+                    pcall(function() manager:Save() end)
+                end
+            end)
         end
         function uiLibrary:Create(classOrInstance, properties)
             local instance3 = classOrInstance
@@ -665,6 +679,16 @@ function Native.library(captures)
         end
 
         local screenGui = Instance.new('ScreenGui', capture10)
+
+        -- The 0.3 s save debounce would drop the last slider drag / typed text
+        -- when the script is re-executed or the UI is torn down inside that
+        -- window, so flush once on destruction.
+        screenGui.Destroying:Connect(function()
+            if not saveQueued then return end
+            saveQueued = false
+            local manager = uiLibrary.SaveManager
+            if manager then pcall(function() manager:Save() end) end
+        end)
 
         function uiLibrary:MakeDraggableOutline(frame2, dragHeight2, respectDragLock2)
             frame2.Active = true
@@ -4269,11 +4293,25 @@ function Native.valueCallbacks(captures)
             end
         end
 
+        -- CursorPosition fires per keystroke and on every soft-keyboard state
+        -- change; each pass reads TextBounds and may call TextService
+        -- GetTextSize, which is the expensive part. Merge the burst so the
+        -- layout pass runs once per frame at most.
+        local repositionQueued = false
+        local function scheduleReposition()
+            if repositionQueued then return end
+            repositionQueued = true
+            task.defer(function()
+                repositionQueued = false
+                value019()
+            end)
+        end
+
         task.spawn(value019)
-        capture01:GetPropertyChangedSignal('Text'):Connect(value019)
-        capture01:GetPropertyChangedSignal('CursorPosition'):Connect(value019)
-        capture01.FocusLost:Connect(value019)
-        capture01.Focused:Connect(value019)
+        capture01:GetPropertyChangedSignal('Text'):Connect(scheduleReposition)
+        capture01:GetPropertyChangedSignal('CursorPosition'):Connect(scheduleReposition)
+        capture01.FocusLost:Connect(scheduleReposition)
+        capture01.Focused:Connect(scheduleReposition)
 
         if capture04.FlagCopying then
             local value026 = capture04:AddContextMenu(capture09)
@@ -493884,33 +493922,40 @@ task.spawn(function()
         Text = 'Spoof Level',
         Default = false,
     })
-    infoGroup:AddInput('IS_LevelValue', {
+    -- Sliders instead of text boxes: dragging never opens the soft keyboard,
+    -- so the text-box focus/reflow chain is out of the input path entirely.
+    -- slider:SetValue() already runs tonumber(), which keeps old config files
+    -- (they stored these as strings) loading correctly.
+    infoGroup:AddSlider('IS_LevelValue', {
         Text = 'Level',
-        Default = '100',
-        Placeholder = '0-1000',
-        Numeric = true,
+        Default = 100,
+        Min = 0,
+        Max = 1000,
+        Rounding = 0,
     })
 
     infoGroup:AddToggle('IS_EloSpoof', {
         Text = 'Spoof Ranked ELO',
         Default = false,
     })
-    infoGroup:AddInput('IS_EloValue', {
+    infoGroup:AddSlider('IS_EloValue', {
         Text = 'ELO',
-        Default = '2000',
-        Placeholder = '0-10000',
-        Numeric = true,
+        Default = 2000,
+        Min = 0,
+        Max = 20000,
+        Rounding = 0,
     })
 
     infoGroup:AddToggle('IS_WinstreakSpoof', {
         Text = 'Spoof Winstreak',
         Default = false,
     })
-    infoGroup:AddInput('IS_WinstreakValue', {
+    infoGroup:AddSlider('IS_WinstreakValue', {
         Text = 'Winstreak',
-        Default = '50',
-        Placeholder = '0-9999',
-        Numeric = true,
+        Default = 50,
+        Min = 0,
+        Max = 9999,
+        Rounding = 0,
     })
 
     -- === BADGE SPOOF ===
@@ -494296,15 +494341,26 @@ task.spawn(function()
         local original = player:GetAttribute(attribute)
         local isWriting = false
         local spoofed = nil
+        local lastEcho, burstStart, burstCount = 0, 0, 0
 
         local conn = player:GetAttributeChangedSignal(attribute):Connect(function()
             if isWriting then return end
             original = player:GetAttribute(attribute)
-            if spoofed ~= nil then
-                isWriting = true
-                player:SetAttribute(attribute, spoofed)
-                isWriting = false
-            end
+            if spoofed == nil then return end
+            -- The game rewrites Level / DisplayELO / winstreak on its own, so
+            -- answering every change instantly ping-pongs between the client
+            -- and the guard forever and locks the frame. Write back at most
+            -- once every 0.15 s, and drop the echo while the game hammers the
+            -- attribute (burst budget), then pick the spoofed value up again.
+            local now = os.clock()
+            if now - lastEcho < 0.15 then return end
+            if now - burstStart > 1 then burstStart, burstCount = now, 0 end
+            burstCount = burstCount + 1
+            if burstCount > 12 then return end
+            lastEcho = now
+            isWriting = true
+            pcall(function() player:SetAttribute(attribute, spoofed) end)
+            isWriting = false
         end)
 
         local guard = {
@@ -494358,12 +494414,18 @@ task.spawn(function()
             local original = stat.Value
             local isWriting = false
 
+            local lastEcho = 0
             local conn = stat:GetPropertyChangedSignal("Value"):Connect(function()
                 if isWriting then return end
                 original = stat.Value
                 if Toggles[toggleName] and Toggles[toggleName].Value then
+                    -- Same ping-pong guard as the attribute version: the match
+                    -- loop rewrites the leaderstat constantly.
+                    local now = os.clock()
+                    if now - lastEcho < 0.15 then return end
+                    lastEcho = now
                     isWriting = true
-                    stat.Value = getValueFn()
+                    pcall(function() stat.Value = getValueFn() end)
                     isWriting = false
                 end
             end)
@@ -494394,6 +494456,7 @@ task.spawn(function()
 
     -- Attribute-to-toggle mapping
     local ATTR_MAP = {
+        IS_NameSpoof      = { attr = "DisplayName", getValue = function() return tostring(Options.IS_NameValue and Options.IS_NameValue.Value or '') end },
         IS_WinstreakSpoof = { attr = "StatisticDuelsWinStreak", getValue = function() return tonumber(Options.IS_WinstreakValue and Options.IS_WinstreakValue.Value) or 50 end },
         IS_LevelSpoof     = { attr = "Level", getValue = function() return tonumber(Options.IS_LevelValue and Options.IS_LevelValue.Value) or 100 end, leaderstat = {"CustomLeaderstats", "Level"} },
         IS_EloSpoof       = { attr = "DisplayELO", getValue = function() return tonumber(Options.IS_EloValue and Options.IS_EloValue.Value) or 2000 end, leaderstat = {"CustomLeaderstats", "Current ELO"} },
@@ -494407,6 +494470,11 @@ task.spawn(function()
     local function applySingleSpoof(player, toggleName)
         local info = ATTR_MAP[toggleName]
         if not info then return end
+        if toggleName == 'IS_NameSpoof' then
+            local text = tostring(info.getValue() or '')
+            -- An empty box would clear the label instead of spoofing it.
+            if string.gsub(text, '%s', '') == '' then return end
+        end
         guardAttribute(player, info.attr):Set(info.getValue())
         if info.leaderstat then
             applyLeaderstat(player, info.leaderstat, toggleName, info.getValue)
@@ -494459,10 +494527,23 @@ task.spawn(function()
         end
     end
 
-    if Options.IS_WinstreakValue then Options.IS_WinstreakValue:OnChanged(function() reapplyToggle('IS_WinstreakSpoof') end) end
-    if Options.IS_LevelValue then Options.IS_LevelValue:OnChanged(function() reapplyToggle('IS_LevelSpoof') end) end
-    if Options.IS_EloValue then Options.IS_EloValue:OnChanged(function() reapplyToggle('IS_EloSpoof') end) end
-    if Options.IS_NametagType then Options.IS_NametagType:OnChanged(function() reapplyToggle('IS_NametagStatus') end) end
+    -- Typing in the value boxes fires once per keystroke; each reapply writes
+    -- attributes and leaderstats, so coalesce a burst into one write 250 ms
+    -- after the last key instead of one write per character.
+    local pendingReapply = {}
+    local function debouncedReapply(toggleName)
+        if pendingReapply[toggleName] then return end
+        pendingReapply[toggleName] = true
+        task.delay(0.25, function()
+            pendingReapply[toggleName] = nil
+            reapplyToggle(toggleName)
+        end)
+    end
+    if Options.IS_WinstreakValue then Options.IS_WinstreakValue:OnChanged(function() debouncedReapply('IS_WinstreakSpoof') end) end
+    if Options.IS_LevelValue then Options.IS_LevelValue:OnChanged(function() debouncedReapply('IS_LevelSpoof') end) end
+    if Options.IS_EloValue then Options.IS_EloValue:OnChanged(function() debouncedReapply('IS_EloSpoof') end) end
+    if Options.IS_NametagType then Options.IS_NametagType:OnChanged(function() debouncedReapply('IS_NametagStatus') end) end
+    if Options.IS_NameValue then Options.IS_NameValue:OnChanged(function() debouncedReapply('IS_NameSpoof') end) end
 
 
     -- === THUMBNAIL SPOOF (replace avatar icon in GUI) ===
@@ -494496,9 +494577,10 @@ task.spawn(function()
             replaceThumbIn(obj)
         end
 
+        -- One pass is enough: the deferred second pass doubled the work for
+        -- every object the game spawns and stuttered the frame.
         thumbConns[1] = playerGui.DescendantAdded:Connect(function(obj)
             replaceThumbIn(obj)
-            task.defer(function() replaceThumbIn(obj) end)
         end)
 
         -- Safety-net rescan in its own thread with a long sleep between
@@ -494832,14 +494914,28 @@ task.spawn(function()
         if not mt then return end
         local oldNc = mt.__namecall
         if not oldNc then return end
+        local invokeGate = {}
         setreadonly(mt, false)
 
         mt.__namecall = newcclosure(function(self, ...)
             local ok, method = pcall(getnamecallmethod)
             if not ok then return oldNc(self, ...) end
 
-            if method ~= "GetUserThumbnailAsync" and method ~= "InvokeServer" and method ~= "Invoke" then
+            if method ~= "GetUserThumbnailAsync" and method ~= "InvokeServer" and method ~= "Invoke"
+                and method ~= "GetLastInputType" then
                 return oldNc(self, ...)
+            end
+
+            -- Frequency guard: a per-remote minimum gap stops the result walk
+            -- from running several times inside one frame when the game polls
+            -- a remote in a loop.
+            local now = os.clock()
+            if method ~= "GetUserThumbnailAsync" then
+                local lastCall = invokeGate[self]
+                if lastCall and now - lastCall < 0.1 then
+                    return oldNc(self, ...)
+                end
+                invokeGate[self] = now
             end
 
             if method == "GetUserThumbnailAsync" then
@@ -494850,6 +494946,16 @@ task.spawn(function()
                         thumbArgs[1] = spoofId
                         return oldNc(self, unpack(thumbArgs))
                     end
+                end
+                return oldNc(self, ...)
+            end
+
+            if method == "GetLastInputType" then
+                if Toggles.IS_DeviceSpoof and Toggles.IS_DeviceSpoof.Value then
+                    local kind = Options.IS_DeviceType and Options.IS_DeviceType.Value or 'Keyboard'
+                    if kind == 'Gamepad' then return Enum.UserInputType.Gamepad1 end
+                    if kind == 'Touch' then return Enum.UserInputType.Touch end
+                    return Enum.UserInputType.Keyboard
                 end
                 return oldNc(self, ...)
             end
@@ -494877,7 +494983,7 @@ task.spawn(function()
                     local visited = 0
                     local function tryPatch(t, depth)
                         depth = depth or 0
-                        if type(t) ~= "table" or seen[t] or depth > 6 or visited > 2000 then return end
+                        if type(t) ~= "table" or seen[t] or depth > 4 or visited > 600 then return end
                         seen[t] = true
                         visited = visited + 1
                         -- Accept both number and string types so we handle any server encoding
@@ -494911,7 +495017,7 @@ task.spawn(function()
 
         setreadonly(mt, true)
     end
-    for _, key in ipairs({ "IS_LevelSpoof", "IS_EloSpoof", "IS_WinstreakSpoof", "IS_AvatarSpoof" }) do
+    for _, key in ipairs({ "IS_LevelSpoof", "IS_EloSpoof", "IS_WinstreakSpoof", "IS_AvatarSpoof", "IS_DeviceSpoof", "IS_NameSpoof" }) do
         if Toggles[key] then
             Toggles[key]:OnChanged(function(v)
                 if v then pcall(installDataHook) end
@@ -494931,8 +495037,19 @@ task.spawn(function()
         Toggles.IS_PingSpoof:OnChanged(function(val)
             if val then
                 pcall(function()
+                    local tried = 0
                     for _, module in pairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
                         if module:IsA("ModuleScript") then
+                            -- Requiring every module in the game runs all of
+                            -- their side effects and stalls the client; only
+                            -- the utility / ping shaped candidates are opened.
+                            local name = string.lower(module.Name)
+                            local interesting = string.find(name, 'util', 1, true)
+                                or string.find(name, 'ping', 1, true)
+                                or string.find(name, 'network', 1, true)
+                                or string.find(name, 'stat', 1, true)
+                            if interesting and tried < 60 then
+                                tried = tried + 1
                             local success, loaded = pcall(require, module)
                             if success and type(loaded) == "table" and loaded.Utility then
                                 local utility = loaded.Utility
@@ -494966,6 +495083,7 @@ task.spawn(function()
 
                                 pingRestore = {Fn = original, Index = upIdx, Original = origPlayers}
                                 break
+                            end
                             end
                         end
                     end
@@ -497964,10 +498082,13 @@ end)
 -- replicated position stays inside the void. Hit registration of everyone
 -- else then resolves against a position nobody can reach.
 --
+-- Placement: like the original build, the switch is appended to the RageBot
+-- panel itself, so it lands directly under "swap weapons when empty" as the
+-- last row of that list. The tuning rows live in a "God Mode" groupbox.
+--
 -- Port differences from the original:
---   * the toggle lives in its own "God Mode" groupbox through the native
---     groupbox API instead of patching the RageBot dropdown from the outside
---   * void method, distance, axis hold value and refresh interval are tunable
+--   * the tunables (void method, distance, axis hold value, refresh interval)
+--     are real rows instead of hardcoded constants
 --   * conflicting character controllers (RageBot, Fly, Anti-Aim floor hide,
 --     Auto Void Spam) are parked while God Mode runs and restored afterwards
 --   * position restore only fires while the root is still at our own void
@@ -498003,25 +498124,18 @@ local okGm, errGm = pcall(function()
         if type(options) == 'table' then return options[id] end
         return nil
     end
+
+    -- Widgets created by this block are the first source of truth, the shared
+    -- Toggles / Options tables the second one.
+    local widgets = {}
     local function cfg(id, fallback)
+        local widget = widgets[id]
+        if widget and widget.Value ~= nil then return widget.Value end
         local toggle = getToggle(id)
         if toggle and toggle.Value ~= nil then return toggle.Value end
         local option = getOption(id)
         if option and option.Value ~= nil then return option.Value end
         return fallback
-    end
-
-    -- ── tab lookup: Combat first, then the usual fallbacks ──────────────────
-    local godTab
-    for _, wanted in ipairs({ 'combat', 'ragebot', 'rage', 'aim', 'main', 'misc' }) do
-        for name, tab in pairs(lib.Window.Tabs) do
-            if tostring(name):lower() == wanted then godTab = tab; break end
-        end
-        if godTab then break end
-    end
-    if not godTab then
-        warn('[GodMode] no suitable tab found')
-        return
     end
 
     -- ── controller state ────────────────────────────────────────────────────
@@ -498181,14 +498295,18 @@ local okGm, errGm = pcall(function()
 
     local function syncToggle(value)
         if syncing then return end
-        local toggle = getToggle('GM_Enabled')
+        local toggle = widgets.GM_Enabled or getToggle('GM_Enabled')
         if not toggle or type(toggle.SetValue) ~= 'function' then return end
         syncing = true
         pcall(function() toggle:SetValue(value) end)
         syncing = false
     end
 
-    local function setEnabled(value)
+    -- The library calls Callback from SetValue, so pushing the state back into
+    -- the toggle re-enters here. The guard keeps a single pass, which also
+    -- stops the conflict snapshot from being overwritten on the second pass.
+    local busy = false
+    local function internalSet(value)
         value = value == true
         stop()
         lastToggleState = value
@@ -498212,6 +498330,16 @@ local okGm, errGm = pcall(function()
         notify('[God Mode] ON - void teleport active')
     end
 
+    local function setEnabled(value)
+        if busy then return end
+        busy = true
+        local ok, err = pcall(internalSet, value)
+        busy = false
+        if not ok then
+            warn('[GodMode] toggle failed: ' .. tostring(err))
+        end
+    end
+
     -- Character respawn invalidates the saved position.
     player.CharacterAdded:Connect(function()
         root, original, voidPoint, staticOffset = nil, nil, nil, nil
@@ -498231,85 +498359,165 @@ local okGm, errGm = pcall(function()
         end
     end)
 
-    -- ── UI ─────────────────────────────────────────────────────────────────
-    local group = godTab:AddLeftGroupbox('God Mode')
-
-    local function onToggleChanged(state)
-        state = state == true
-        if lastToggleState == state then return end
-        lastToggleState = state
-        setEnabled(state)
-    end
-
-    local toggle
-    local okToggle, created = pcall(function()
-        return group:AddToggle('GM_Enabled', {
-            Text = 'God Mode',
-            Default = false,
-            Tooltip = 'Server sees you inside the void, your own screen stays normal',
-            Callback = onToggleChanged,
-        })
-    end)
-    if okToggle then toggle = created end
-    if toggle and type(toggle.OnChanged) == 'function' then
-        pcall(function() toggle:OnChanged(onToggleChanged) end)
-    else
-        -- no option object returned: read the registered toggle table instead
-        local registered = getToggle('GM_Enabled')
-        if registered and type(registered.OnChanged) == 'function' then
-            pcall(function() registered:OnChanged(onToggleChanged) end)
+    -- ── placement ──────────────────────────────────────────────────────────
+    -- The RageBot panel is a flat list of rows, so the toggle appended to it
+    -- becomes the last row, directly under "swap weapons when empty".
+    local ragePanel
+    for name, candidate in pairs(lib.Window.Tabs) do
+        local low = tostring(name):lower()
+        if (low == 'ragebot' or low == 'rage') and type(candidate.AddToggle) == 'function' then
+            ragePanel = candidate
+            break
         end
     end
 
-    pcall(function()
-        group:AddDropdown('GM_Mode', {
-            Text = 'Void Method',
-            Values = { 'Void Teleport', 'Radial', 'Axis Snap', 'Static' },
-            Default = 1,
-            Tooltip = 'Void Teleport = original MUE behaviour (radial point, one axis pinned)',
-        })
-        group:AddSlider('GM_Distance', {
-            Text = 'Distance',
-            Default = 125000000,
-            Min = 1000000,
-            Max = 500000000,
-            Rounding = 0,
-            Suffix = ' studs',
-        })
-        group:AddSlider('GM_AxisValue', {
-            Text = 'Axis Hold Value',
-            Default = 1073741824,
-            Min = 1000000,
-            Max = 2147483000,
-            Rounding = 0,
-        })
-        group:AddSlider('GM_Interval', {
-            Text = 'Refresh',
-            Default = 0,
-            Min = 0,
-            Max = 500,
-            Rounding = 0,
-            Suffix = ' ms',
-            Tooltip = '0 = every Heartbeat, otherwise the minimum time between two void jumps',
-        })
-        group:AddToggle('GM_PauseConflicts', {
-            Text = 'Park conflicting features',
-            Default = true,
-            Tooltip = 'Turns off RageBot / Fly / Anti-Aim floor hide / Auto Void Spam while God Mode runs, restores them after',
-        })
-        group:AddToggle('GM_ClearVelocity', {
-            Text = 'Clear velocity',
-            Default = false,
-        })
-        group:AddToggle('GM_RestoreOnDeath', {
-            Text = 'Keep on respawn',
-            Default = true,
-        })
-        group:AddToggle('GM_Notify', {
-            Text = 'Notify on toggle',
-            Default = true,
-        })
-    end)
+    if not ragePanel then
+        -- last resort: whichever panel accepts native rows
+        for name, candidate in pairs(lib.Window.Tabs) do
+            if type(candidate.AddToggle) == 'function' then
+                ragePanel = candidate
+                warn('[GodMode] ragebot panel not found, appending to: ' .. tostring(name))
+                break
+            end
+        end
+    end
+
+    local function findGroupboxTab(names)
+        for _, wanted in ipairs(names) do
+            for name, candidate in pairs(lib.Window.Tabs) do
+                if tostring(name):lower() == wanted and type(candidate.AddLeftGroupbox) == 'function' then
+                    return candidate
+                end
+            end
+        end
+        return nil
+    end
+    local paramTab = findGroupboxTab({ 'combat', 'main', 'misc' })
+
+    local paramGroup
+    if paramTab then
+        local okGroup, created = pcall(function() return paramTab:AddLeftGroupbox('God Mode') end)
+        if okGroup then paramGroup = created end
+    end
+
+    if not ragePanel and not paramGroup then
+        warn('[GodMode] no RageBot panel and no groupbox host found')
+        return
+    end
+
+    -- ── rows ───────────────────────────────────────────────────────────────
+    local function track(id, factory)
+        local ok, widget = pcall(factory)
+        if ok and widget then
+            widgets[id] = widget
+            return widget
+        end
+        return nil
+    end
+
+    local toggle = nil
+    if ragePanel then
+        toggle = track('GM_Enabled', function()
+            return ragePanel:AddToggle('GM_Enabled', {
+                Text = 'god mode',
+                Default = false,
+                Tooltip = 'Void teleport: the server sees you inside the void',
+                Callback = function(state) setEnabled(state == true) end,
+            })
+        end)
+    end
+    if not toggle and paramGroup then
+        toggle = track('GM_Enabled', function()
+            return paramGroup:AddToggle('GM_Enabled', {
+                Text = 'God Mode',
+                Default = false,
+                Tooltip = 'Void teleport: the server sees you inside the void',
+                Callback = function(state) setEnabled(state == true) end,
+            })
+        end)
+    end
+    if not toggle then
+        warn('[GodMode] could not create the God Mode toggle')
+        return
+    end
+
+    do
+        local function onChange(state)
+            state = state == true
+            if lastToggleState == state then return end
+            lastToggleState = state
+            setEnabled(state)
+        end
+        if type(toggle.OnChanged) == 'function' then
+            pcall(function() toggle:OnChanged(onChange) end)
+        end
+    end
+
+    if paramGroup then
+        track('GM_Mode', function()
+            return paramGroup:AddDropdown('GM_Mode', {
+                Text = 'Void Method',
+                Values = { 'Void Teleport', 'Radial', 'Axis Snap', 'Static' },
+                Default = 1,
+                Tooltip = 'Void Teleport = original MUE behaviour (radial point, one axis pinned)',
+            })
+        end)
+        track('GM_Distance', function()
+            return paramGroup:AddSlider('GM_Distance', {
+                Text = 'Distance',
+                Default = 125000000,
+                Min = 1000000,
+                Max = 500000000,
+                Rounding = 0,
+                Suffix = ' studs',
+            })
+        end)
+        track('GM_AxisValue', function()
+            return paramGroup:AddSlider('GM_AxisValue', {
+                Text = 'Axis Hold Value',
+                Default = 1073741824,
+                Min = 1000000,
+                Max = 2147483000,
+                Rounding = 0,
+            })
+        end)
+        track('GM_Interval', function()
+            return paramGroup:AddSlider('GM_Interval', {
+                Text = 'Refresh',
+                Default = 0,
+                Min = 0,
+                Max = 500,
+                Rounding = 0,
+                Suffix = ' ms',
+                Tooltip = '0 = every Heartbeat, otherwise the minimum time between two void jumps',
+            })
+        end)
+        track('GM_PauseConflicts', function()
+            return paramGroup:AddToggle('GM_PauseConflicts', {
+                Text = 'Park conflicting features',
+                Default = true,
+                Tooltip = 'Turns off RageBot / Fly / Anti-Aim floor hide / Auto Void Spam while God Mode runs, restores them after',
+            })
+        end)
+        track('GM_ClearVelocity', function()
+            return paramGroup:AddToggle('GM_ClearVelocity', {
+                Text = 'Clear velocity',
+                Default = false,
+            })
+        end)
+        track('GM_RestoreOnDeath', function()
+            return paramGroup:AddToggle('GM_RestoreOnDeath', {
+                Text = 'Keep on respawn',
+                Default = true,
+            })
+        end)
+        track('GM_Notify', function()
+            return paramGroup:AddToggle('GM_Notify', {
+                Text = 'Notify on toggle',
+                Default = true,
+            })
+        end)
+    end
 
     -- External access and clean hand-off on a second load of this script.
     local api = {
