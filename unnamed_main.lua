@@ -494320,141 +494320,16 @@ task.spawn(function()
         DoubleClick = false,
     })
 
-    -- === SPOOF ENGINE ===
-    local rawget = rawget
-    local rawset = rawset
+    -- === SPOOF ENGINE (rewritten: interval-based, no per-change write-war) ===
+    -- The old version reacted to every attribute / leaderstat change with an
+    -- instant SetAttribute / Value write-back. During a match the game rewrites
+    -- Level / ELO / Winstreak every frame, so the guard ping-ponged with the
+    -- client and froze the frame. Spoofs are now (re)applied on a fixed slow
+    -- timer instead of on every signal, which costs almost nothing idle and
+    -- never fights the game per-frame.
+
     local pcall = pcall
 
-    local function safeCall(fn, ...)
-        local ok, err = pcall(fn, ...)
-        if not ok then warn("[IdentitySpoof]", err) end
-        return ok
-    end
-
-    -- Attribute guard system
-    local attrGuards = {}
-
-    local function guardAttribute(player, attribute)
-        local key = tostring(player.UserId) .. ":" .. attribute
-        if attrGuards[key] then return attrGuards[key] end
-
-        local original = player:GetAttribute(attribute)
-        local isWriting = false
-        local spoofed = nil
-        local lastEcho, burstStart, burstCount = 0, 0, 0
-
-        local conn = player:GetAttributeChangedSignal(attribute):Connect(function()
-            if isWriting then return end
-            original = player:GetAttribute(attribute)
-            if spoofed == nil then return end
-            -- The game rewrites Level / DisplayELO / winstreak on its own, so
-            -- answering every change instantly ping-pongs between the client
-            -- and the guard forever and locks the frame. Write back at most
-            -- once every 0.15 s, and drop the echo while the game hammers the
-            -- attribute (burst budget), then pick the spoofed value up again.
-            local now = os.clock()
-            if now - lastEcho < 0.15 then return end
-            if now - burstStart > 1 then burstStart, burstCount = now, 0 end
-            burstCount = burstCount + 1
-            if burstCount > 12 then return end
-            lastEcho = now
-            isWriting = true
-            pcall(function() player:SetAttribute(attribute, spoofed) end)
-            isWriting = false
-        end)
-
-        local guard = {
-            Set = function(_, val)
-                spoofed = val
-                isWriting = true
-                player:SetAttribute(attribute, val or original)
-                isWriting = false
-            end,
-            Restore = function(_)
-                spoofed = nil
-                isWriting = true
-                player:SetAttribute(attribute, original)
-                isWriting = false
-            end,
-            Destroy = function(_)
-                conn:Disconnect()
-                pcall(function() player:SetAttribute(attribute, original) end)
-                attrGuards[key] = nil
-            end,
-        }
-
-        attrGuards[key] = guard
-        return guard
-    end
-
-    -- Leaderstat spoof system
-    local leaderstatEntries = {}
-
-    local function applyLeaderstat(player, path, toggleName, getValueFn)
-        local entryKey = tostring(player.UserId) .. ":" .. table.concat(path, "/")
-        if leaderstatEntries[entryKey] then return end
-
-        task.spawn(function()
-            local current = player
-            for _, name in ipairs(path) do
-                local child = current:FindFirstChild(name)
-                if not child then
-                    local startT = os.clock()
-                    repeat
-                        child = current:FindFirstChild(name)
-                        if child then break end
-                        task.wait(0.1)
-                    until child or (os.clock() - startT > 10)
-                end
-                if not child then return end
-                current = child
-            end
-
-            local stat = current
-            local original = stat.Value
-            local isWriting = false
-
-            local lastEcho = 0
-            local conn = stat:GetPropertyChangedSignal("Value"):Connect(function()
-                if isWriting then return end
-                original = stat.Value
-                if Toggles[toggleName] and Toggles[toggleName].Value then
-                    -- Same ping-pong guard as the attribute version: the match
-                    -- loop rewrites the leaderstat constantly.
-                    local now = os.clock()
-                    if now - lastEcho < 0.15 then return end
-                    lastEcho = now
-                    isWriting = true
-                    pcall(function() stat.Value = getValueFn() end)
-                    isWriting = false
-                end
-            end)
-
-            leaderstatEntries[entryKey] = {
-                Stat = stat,
-                Original = original,
-                Connection = conn,
-            }
-
-            if Toggles[toggleName] and Toggles[toggleName].Value then
-                isWriting = true
-                stat.Value = getValueFn()
-                isWriting = false
-            end
-        end)
-    end
-
-    local function removeLeaderstat(player, path)
-        local entryKey = tostring(player.UserId) .. ":" .. table.concat(path, "/")
-        local entry = leaderstatEntries[entryKey]
-        if entry then
-            entry.Connection:Disconnect()
-            pcall(function() entry.Stat.Value = entry.Original end)
-            leaderstatEntries[entryKey] = nil
-        end
-    end
-
-    -- Attribute-to-toggle mapping
     local ATTR_MAP = {
         IS_NameSpoof      = { attr = "DisplayName", getValue = function() return tostring(Options.IS_NameValue and Options.IS_NameValue.Value or '') end },
         IS_WinstreakSpoof = { attr = "StatisticDuelsWinStreak", getValue = function() return tonumber(Options.IS_WinstreakValue and Options.IS_WinstreakValue.Value) or 50 end },
@@ -494466,84 +494341,81 @@ task.spawn(function()
         IS_NosniyTeam     = { attr = "GroupRank", getValue = function() return 255 end },
     }
 
-    -- Apply one attribute spoof to a player
-    local function applySingleSpoof(player, toggleName)
-        local info = ATTR_MAP[toggleName]
-        if not info then return end
-        if toggleName == 'IS_NameSpoof' then
-            local text = tostring(info.getValue() or '')
-            -- An empty box would clear the label instead of spoofing it.
-            if string.gsub(text, '%s', '') == '' then return end
+    local function setAttr(player, attribute, value)
+        -- Only write when the current value differs. Re-writing the same value
+        -- every tick still fires the game's attribute listeners and stutters.
+        local ok, cur = pcall(function() return player:GetAttribute(attribute) end)
+        if ok and cur == value then return end
+        pcall(function() player:SetAttribute(attribute, value) end)
+    end
+
+    local function setLeaderstat(player, path, value)
+        local current = player
+        for _, name in ipairs(path) do
+            current = current:FindFirstChild(name)
+            if not current then return false end
         end
-        guardAttribute(player, info.attr):Set(info.getValue())
-        if info.leaderstat then
-            applyLeaderstat(player, info.leaderstat, toggleName, info.getValue)
+        local ok, cur = pcall(function() return current.Value end)
+        if ok and cur == value then return true end
+        pcall(function() current.Value = value end)
+        return true
+    end
+
+    -- Apply every enabled spoof to LocalPlayer once. Used by toggle/slider
+    -- callbacks for immediate response and by the timer loop to stay fresh.
+    local function applySpoofsOnce()
+        if not LocalPlayer then return end
+        for toggleName, info in pairs(ATTR_MAP) do
+            if not (Toggles[toggleName] and Toggles[toggleName].Value) then continue end
+            local ok, val = pcall(info.getValue)
+            if not ok then continue end
+            if info.attr then setAttr(LocalPlayer, info.attr, val) end
+            if info.leaderstat then setLeaderstat(LocalPlayer, info.leaderstat, val) end
         end
     end
 
-    -- Restore one attribute spoof from a player
-    local function restoreSingleSpoof(player, toggleName)
-        local info = ATTR_MAP[toggleName]
-        if not info then return end
-        local key = tostring(player.UserId) .. ":" .. info.attr
-        local guard = attrGuards[key]
-        if guard then
-            guard:Destroy()
-        end
-        if info.leaderstat then
-            removeLeaderstat(player, info.leaderstat)
-        end
-    end
-
-    -- Apply all enabled attribute spoofs to LocalPlayer only
-    local function applyAllSpoofs()
-        for toggleName, _ in pairs(ATTR_MAP) do
-            if Toggles[toggleName] and Toggles[toggleName].Value then
-                applySingleSpoof(LocalPlayer, toggleName)
+    local function wireToggle(toggleName)
+        local t = Toggles[toggleName]
+        if not t then return end
+        t:OnChanged(function(val)
+            if val then
+                pcall(applySpoofsOnce)
             end
-        end
-    end
-
-    -- Apply on start
-    applyAllSpoofs()
-
-    -- Wire up each toggle: ON = apply to self, OFF = restore instantly
-    for toggleName, _ in pairs(ATTR_MAP) do
-        if Toggles[toggleName] then
-            Toggles[toggleName]:OnChanged(function(val)
-                if val then
-                    safeCall(applySingleSpoof, LocalPlayer, toggleName)
-                else
-                    safeCall(restoreSingleSpoof, LocalPlayer, toggleName)
-                end
-            end)
-        end
-    end
-
-    -- Slider/dropdown change callbacks to re-apply active spoofs (self only)
-    local function reapplyToggle(toggleName)
-        if Toggles[toggleName] and Toggles[toggleName].Value then
-            safeCall(applySingleSpoof, LocalPlayer, toggleName)
-        end
-    end
-
-    -- Typing in the value boxes fires once per keystroke; each reapply writes
-    -- attributes and leaderstats, so coalesce a burst into one write 250 ms
-    -- after the last key instead of one write per character.
-    local pendingReapply = {}
-    local function debouncedReapply(toggleName)
-        if pendingReapply[toggleName] then return end
-        pendingReapply[toggleName] = true
-        task.delay(0.25, function()
-            pendingReapply[toggleName] = nil
-            reapplyToggle(toggleName)
         end)
     end
-    if Options.IS_WinstreakValue then Options.IS_WinstreakValue:OnChanged(function() debouncedReapply('IS_WinstreakSpoof') end) end
-    if Options.IS_LevelValue then Options.IS_LevelValue:OnChanged(function() debouncedReapply('IS_LevelSpoof') end) end
-    if Options.IS_EloValue then Options.IS_EloValue:OnChanged(function() debouncedReapply('IS_EloSpoof') end) end
-    if Options.IS_NametagType then Options.IS_NametagType:OnChanged(function() debouncedReapply('IS_NametagStatus') end) end
-    if Options.IS_NameValue then Options.IS_NameValue:OnChanged(function() debouncedReapply('IS_NameSpoof') end) end
+    for toggleName in pairs(ATTR_MAP) do
+        wireToggle(toggleName)
+    end
+
+    local function wireOption(option, toggleName)
+        if not option then return end
+        option:OnChanged(function()
+            if Toggles[toggleName] and Toggles[toggleName].Value then
+                pcall(applySpoofsOnce)
+            end
+        end)
+    end
+    wireOption(Options.IS_WinstreakValue, 'IS_WinstreakSpoof')
+    wireOption(Options.IS_LevelValue, 'IS_LevelSpoof')
+    wireOption(Options.IS_EloValue, 'IS_EloSpoof')
+    wireOption(Options.IS_NametagType, 'IS_NametagStatus')
+    wireOption(Options.IS_NameValue, 'IS_NameSpoof')
+
+    -- Fixed-interval reapplication: no signal connections, no per-change
+    -- writes, so the match loop cannot ping-pong with us and freeze the client.
+    task.spawn(function()
+        while true do
+            task.wait(1)
+            local any = false
+            for toggleName, _ in pairs(ATTR_MAP) do
+                if Toggles[toggleName] and Toggles[toggleName].Value then
+                    any = true
+                    break
+                end
+            end
+            if any then pcall(applySpoofsOnce) end
+        end
+    end)
 
 
     -- === THUMBNAIL SPOOF (replace avatar icon in GUI) ===
@@ -494630,37 +494502,21 @@ task.spawn(function()
                 task.spawn(startThumbSpoof)
                 task.spawn(function()
                     local sid = tonumber(Options.IS_AvatarUserId and Options.IS_AvatarUserId.Value)
-                    if not sid then
-                        lib:Notify("[CharSpoof] no UserId set", 4)
-                        return
-                    end
+                    if not sid then return end
                     local char = LocalPlayer.Character
                     for i = 1, 30 do
                         if char then break end
                         task.wait(0.2)
                         char = LocalPlayer.Character
                     end
-                    if not char then
-                        lib:Notify("[CharSpoof] no character", 4)
-                        return
-                    end
-                    local ok, msg = AvatarSpoof.ApplyToCharacter(char, sid)
-                    if ok then
-                        lib:Notify("[CharSpoof] " .. tostring(msg), 3)
-                    else
-                        lib:Notify("[CharSpoof] FAIL: " .. tostring(msg), 5)
-                    end
+                    if not char then return end
+                    AvatarSpoof.ApplyToCharacter(char, sid)
                     AvatarSpoof.Watch(char)
                 end)
             else
                 stopThumbSpoof()
                 task.spawn(function()
-                    local ok, err = pcall(AvatarSpoof.Restore)
-                    if ok then
-                        lib:Notify("[CharSpoof] restored", 2)
-                    else
-                        lib:Notify("[CharSpoof] restore err: " .. tostring(err), 4)
-                    end
+                    pcall(AvatarSpoof.Restore)
                 end)
             end
         end)
@@ -494891,132 +494747,21 @@ task.spawn(function()
             if not (Toggles.IS_AvatarSpoof and Toggles.IS_AvatarSpoof.Value) then return end
 
             local sid = tonumber(Options.IS_AvatarUserId and Options.IS_AvatarUserId.Value)
-            if not sid then lib:Notify("[CharSpoof] no UserId set", 4) return end
+            if not sid then return end
 
-            local ok, msg = AvatarSpoof.ApplyToCharacter(char, sid)
-            if ok then
-                lib:Notify("[CharSpoof] reapplied", 3)
-            else
-                lib:Notify("[CharSpoof] reapply fail: " .. tostring(msg), 5)
-            end
+            AvatarSpoof.ApplyToCharacter(char, sid)
             AvatarSpoof.Watch(char)
         end)
     end)
 
-    -- === DATA HOOK (Level/ELO/Winstreak on profile card + thumbnail) ===
-    -- Installed the first time Level / ELO / Winstreak / Avatar spoof is
-    -- turned on, so it isn't in front of every game call otherwise.
-    local dataHookInstalled = false
-    local function installDataHook()
-        if dataHookInstalled then return end
-        dataHookInstalled = true
-        local mt = getrawmetatable(game)
-        if not mt then return end
-        local oldNc = mt.__namecall
-        if not oldNc then return end
-        local invokeGate = {}
-        setreadonly(mt, false)
-
-        mt.__namecall = newcclosure(function(self, ...)
-            local ok, method = pcall(getnamecallmethod)
-            if not ok then return oldNc(self, ...) end
-
-            if method ~= "GetUserThumbnailAsync" and method ~= "InvokeServer" and method ~= "Invoke"
-                and method ~= "GetLastInputType" then
-                return oldNc(self, ...)
-            end
-
-            -- Frequency guard: a per-remote minimum gap stops the result walk
-            -- from running several times inside one frame when the game polls
-            -- a remote in a loop.
-            local now = os.clock()
-            if method ~= "GetUserThumbnailAsync" then
-                local lastCall = invokeGate[self]
-                if lastCall and now - lastCall < 0.1 then
-                    return oldNc(self, ...)
-                end
-                invokeGate[self] = now
-            end
-
-            if method == "GetUserThumbnailAsync" then
-                if self == Players and Toggles.IS_AvatarSpoof and Toggles.IS_AvatarSpoof.Value then
-                    local thumbArgs = {...}
-                    local spoofId = tonumber(Options.IS_AvatarUserId and Options.IS_AvatarUserId.Value)
-                    if spoofId and thumbArgs[1] == LocalPlayer.UserId then
-                        thumbArgs[1] = spoofId
-                        return oldNc(self, unpack(thumbArgs))
-                    end
-                end
-                return oldNc(self, ...)
-            end
-
-            if method == "GetLastInputType" then
-                if Toggles.IS_DeviceSpoof and Toggles.IS_DeviceSpoof.Value then
-                    local kind = Options.IS_DeviceType and Options.IS_DeviceType.Value or 'Keyboard'
-                    if kind == 'Gamepad' then return Enum.UserInputType.Gamepad1 end
-                    if kind == 'Touch' then return Enum.UserInputType.Touch end
-                    return Enum.UserInputType.Keyboard
-                end
-                return oldNc(self, ...)
-            end
-
-            -- Nothing to patch unless a stats spoof is on. Skipping here avoids
-            -- walking every (often large) table the game passes through
-            -- InvokeServer / BindableFunction:Invoke, which caused freezes.
-            local anySpoof = (Toggles.IS_LevelSpoof and Toggles.IS_LevelSpoof.Value)
-                or (Toggles.IS_EloSpoof and Toggles.IS_EloSpoof.Value)
-                or (Toggles.IS_WinstreakSpoof and Toggles.IS_WinstreakSpoof.Value)
-            if not anySpoof then
-                return oldNc(self, ...)
-            end
-
-            local results = table.pack(oldNc(self, ...))
-
-            -- Intercept both RemoteFunction:InvokeServer and BindableFunction:Invoke
-            local isInvokable = false
-            pcall(function()
-                isInvokable = self:IsA("RemoteFunction") or self:IsA("BindableFunction")
-            end)
-            if isInvokable and type(results[1]) == "table" then
-                pcall(function()
-                    local seen = {}
-                    local visited = 0
-                    local function tryPatch(t, depth)
-                        depth = depth or 0
-                        if type(t) ~= "table" or seen[t] or depth > 4 or visited > 600 then return end
-                        seen[t] = true
-                        visited = visited + 1
-                        -- Accept both number and string types so we handle any server encoding
-                        local hasLevel  = t.Level ~= nil and (type(t.Level) == "number" or type(t.Level) == "string")
-                        local hasELO    = t.DisplayELO ~= nil
-                        local hasStreak = t.StatisticDuelsWinStreak ~= nil and (type(t.StatisticDuelsWinStreak) == "number" or type(t.StatisticDuelsWinStreak) == "string")
-                        if hasLevel or hasELO or hasStreak then
-                            if hasLevel and Toggles.IS_LevelSpoof and Toggles.IS_LevelSpoof.Value then
-                                local v = tonumber(Options.IS_LevelValue and Options.IS_LevelValue.Value) or 100
-                                t.Level = type(t.Level) == "string" and tostring(math.floor(v)) or v
-                            end
-                            if hasELO and Toggles.IS_EloSpoof and Toggles.IS_EloSpoof.Value then
-                                local v = tonumber(Options.IS_EloValue and Options.IS_EloValue.Value) or 2000
-                                t.DisplayELO = type(t.DisplayELO) == "string" and tostring(math.floor(v)) or v
-                            end
-                            if hasStreak and Toggles.IS_WinstreakSpoof and Toggles.IS_WinstreakSpoof.Value then
-                                local v = tonumber(Options.IS_WinstreakValue and Options.IS_WinstreakValue.Value) or 50
-                                t.StatisticDuelsWinStreak = type(t.StatisticDuelsWinStreak) == "string" and tostring(math.floor(v)) or v
-                            end
-                        end
-                        for _, v in pairs(t) do
-                            if type(v) == "table" then tryPatch(v, depth + 1) end
-                        end
-                    end
-                    pcall(tryPatch, results[1], 0)
-                end)
-            end
-
-            return table.unpack(results, 1, results.n)
-        end)
-
-        setreadonly(mt, true)
-    end
+    -- === DATA HOOK (removed) ===
+    -- The __namecall hook intercepted every game method call with a
+    -- pcall(getnamecallmethod) on each one, stuttering the client even when it
+    -- passed straight through, and the InvokeServer result-table walk froze it
+    -- outright. Stats spoof now relies on the attribute / leaderstat writes in
+    -- the SPOOF ENGINE above, and thumbnail spoof uses the PlayerGui
+    -- replaceThumbIn pass, so this hook is gone.
+    local function installDataHook() end
     for _, key in ipairs({ "IS_LevelSpoof", "IS_EloSpoof", "IS_WinstreakSpoof", "IS_AvatarSpoof", "IS_DeviceSpoof", "IS_NameSpoof" }) do
         if Toggles[key] then
             Toggles[key]:OnChanged(function(v)
@@ -497797,8 +497542,7 @@ task.spawn(function()
 
         local function refresh()
             if Toggles.IS_RankedCharm.Value then
-                local n = apply()
-                if n > 0 then lib:Notify(('[RankedCharm] %s %s on %d weapons (re-equip to see it)'):format(Options.IS_RankedCharmSeason.Value, Options.IS_RankedCharmRank.Value, n), 3) end
+                apply()
             end
         end
         Toggles.IS_RankedCharm:OnChanged(function(on)
@@ -498288,9 +498032,7 @@ local okGm, errGm = pcall(function()
     end
 
     local function notify(text)
-        if cfg('GM_Notify', true) and lib.Notify then
-            pcall(function() lib:Notify(text, 3) end)
-        end
+        -- Suppressed notification spam (God Mode ON / OFF / respawn).
     end
 
     local function syncToggle(value)
